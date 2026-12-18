@@ -7,18 +7,13 @@ import express from "express";
 import cors from "cors";
 import rateLimit from "express-rate-limit";
 
+import { Aptos, AptosConfig, Network } from "@aptos-labs/ts-sdk";
 import {
-  Account,
-  AccountAddress,
-  Aptos,
-  AptosConfig,
-  Ed25519PrivateKey,
-  Network,
-  PrivateKey,
-  PrivateKeyVariants,
-} from "@aptos-labs/ts-sdk";
-
-import { ShelbyNodeClient } from "@shelby-protocol/sdk/node";
+  S3Client,
+  PutObjectCommand,
+  GetObjectCommand,
+  ListObjectsV2Command,
+} from "@aws-sdk/client-s3";
 
 // ─── App setup ───────────────────────────────────────────────────────────────
 
@@ -39,42 +34,32 @@ app.use("/api/ai", aiLimiter);
 
 // ─── Env validation ──────────────────────────────────────────────────────────
 
-if (!process.env.VITE_SHELBY_API_KEY)
-  throw new Error("Missing VITE_SHELBY_API_KEY");
-if (!process.env.VITE_SHELBY_ACCOUNT_PRIVATE_KEY)
-  throw new Error("Missing VITE_SHELBY_ACCOUNT_PRIVATE_KEY");
-if (!process.env.VITE_SHELBY_ACCOUNT_ADDRESS)
-  throw new Error("Missing VITE_SHELBY_ACCOUNT_ADDRESS");
+for (const k of [
+  "SHELBY_ACCESS_KEY_ID",
+  "SHELBY_SECRET_ACCESS_KEY",
+  "SHELBY_BUCKET",
+  "VITE_SHELBY_ACCOUNT_ADDRESS", // địa chỉ ví mặc định (author fallback)
+]) {
+  if (!process.env[k]) throw new Error("Missing " + k);
+}
 
-// ─── Shelby client ───────────────────────────────────────────────────────────
-
-const shelbyClient = new ShelbyNodeClient({
-  network:   Network.SHELBYNET,
-  apiKey:    process.env.VITE_SHELBY_API_KEY,
-  // Nhiều request (đăng story, trừ quota, lưu comment/like...) đều dùng
-  // chung 1 signer account. Với transaction thường (sequence-number based),
-  // 2 request chạm chain gần như cùng lúc sẽ tranh nhau cùng 1 sequence
-  // number → lỗi "Transaction already in mempool with a different payload".
-  // orderless: true chuyển sang dùng nonce ngẫu nhiên (thay vì sequence
-  // number) cho mỗi giao dịch, cho phép gửi đồng thời an toàn.
-  orderless: true,
+// ─── Shelby S3 gateway (beta) ────────────────────────────────────────────────
+// Docs: https://docs.shelby.xyz/tools/s3-gateway
+// Credentials lấy ở console.shelby.xyz. CHỈ dùng phía server, không bao giờ
+// đưa secret xuống browser.
+const s3 = new S3Client({
+  endpoint: process.env.SHELBY_S3_ENDPOINT ?? "https://s3.beta.shelby.xyz",
+  region:   "default",
+  credentials: {
+    accessKeyId:     process.env.SHELBY_ACCESS_KEY_ID!,
+    secretAccessKey: process.env.SHELBY_SECRET_ACCESS_KEY!,
+  },
+  forcePathStyle: true,
+  requestChecksumCalculation:  "WHEN_REQUIRED",
+  responseChecksumValidation:  "WHEN_REQUIRED",
 });
 
-// AIP-80: SDK khuyến nghị private key phải ở dạng chuẩn "ed25519-priv-0x...".
-// Nếu biến môi trường đang lưu key ở dạng hex thô (không có tiền tố), format
-// lại cho đúng chuẩn để hết warning — không ảnh hưởng gì đến giá trị key.
-const formattedPrivateKey = PrivateKey.formatPrivateKey(
-  process.env.VITE_SHELBY_ACCOUNT_PRIVATE_KEY,
-  PrivateKeyVariants.Ed25519
-);
-
-const signer = Account.fromPrivateKey({
-  privateKey: new Ed25519PrivateKey(formattedPrivateKey),
-});
-
-const SHELBY_BASE =
-  "https://api.shelbynet.shelby.xyz/shelby/v1/blobs/" +
-  process.env.VITE_SHELBY_ACCOUNT_ADDRESS + "/";
+const BUCKET = process.env.SHELBY_BUCKET!;
 
 // ─── Subscriptions config ────────────────────────────────────────────────────
 // Payment collected in APT (testnet) for now. Once shelbyUSD's coin/FA address
@@ -149,52 +134,30 @@ async function shelbyFetchJSON<T = any>(
   const ctrl  = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
-    const r = await fetch(SHELBY_BASE + blobName, { signal: ctrl.signal });
-    clearTimeout(timer);
-    if (!r.ok) return null;
-    const text = await r.text();
-    const data = JSON.parse(text);
+    const r = await s3.send(
+      new GetObjectCommand({ Bucket: BUCKET, Key: blobName }),
+      { abortSignal: ctrl.signal }
+    );
+    const data = JSON.parse(await r.Body!.transformToString());
     if (data?.error) return null;
     return data as T;
   } catch {
+    return null; // NoSuchKey, timeout, parse error...
+  } finally {
     clearTimeout(timer);
-    return null;
   }
 }
 
-// ─── Location hint (bắt buộc để tránh lỗi on-chain E_NO_LOCATION_SELECTED) ──
-// Account chưa từng ghi dữ liệu lên Shelby (chưa có "location preference")
-// PHẢI kèm theo locationHint/selectedLocation trong mỗi lần upload, nếu
-// không giao dịch registerBlob sẽ abort với Move error E_NO_LOCATION_SELECTED.
-// Ta lấy danh sách location đang hoạt động qua getLocationNames() một lần,
-// cache lại, và dùng location đầu tiên cho mọi lần upload sau đó.
-let _shelbyLocationCache: string | null = null;
-
-async function getShelbyLocationHint(): Promise<string | undefined> {
-  if (_shelbyLocationCache) return _shelbyLocationCache;
-  try {
-    const names = await shelbyClient.metadata.getLocationNames();
-    if (Array.isArray(names) && names.length > 0) {
-      _shelbyLocationCache = names[0];
-      console.log(`[shelby] using location hint: "${_shelbyLocationCache}"`);
-      return _shelbyLocationCache;
-    }
-    console.warn("[shelby] getLocationNames() returned no activated locations");
-  } catch (err) {
-    console.error("[shelby] could not fetch location names:", err);
-  }
-  return undefined;
-}
-
+// Shelby S3 gateway không cho ghi đè nội dung KHÁC lên một key đã tồn tại
+// (409 ObjectAlreadyExists) — vì vậy dữ liệu hay bị sửa dùng "versioned blobs"
+// bên dưới (mỗi lần ghi = key mới).
 async function shelbyUpload(blobName: string, payload: unknown): Promise<void> {
-  const bytes = new TextEncoder().encode(JSON.stringify(payload));
-  const locationHint = await getShelbyLocationHint();
-  await shelbyClient.upload({
-    blobData:         bytes,
-    signer,
-    blobName,
-    options: locationHint ? { locationHint } : undefined,
-  });
+  await s3.send(new PutObjectCommand({
+    Bucket:      BUCKET,
+    Key:         blobName,
+    Body:        JSON.stringify(payload),
+    ContentType: "application/json",
+  }));
 }
 
 // ─── Versioned blobs (cho dữ liệu bị GHI ĐÈ nhiều lần: sub theo wallet,
@@ -243,29 +206,24 @@ async function shelbyUploadVersioned(key: string, payload: unknown): Promise<str
   return blobName;
 }
 
-// ─── Liệt kê blob của account (SDK 0.9.x) ───────────────────────────────────
-// SDK 0.9.1 đã bỏ coordination.getAccountBlobs(); việc đọc/liệt kê giờ đi qua
-// indexer: shelbyClient.index.listObjectsByPrefix(). Hàm này giữ nguyên hình
-// dạng dữ liệu cũ ({ blobNameSuffix, creationMicros }) để phần code còn lại
-// không phải đổi. `key` của object chính là blobName không kèm tiền tố owner.
+// ─── Liệt kê object trong bucket (S3 ListObjectsV2) ─────────────────────────
+// Giữ nguyên hình dạng dữ liệu cũ ({ blobNameSuffix, creationMicros }) để phần
+// code còn lại không phải đổi. Lưu ý: object mới có thể mất vài giây mới xuất
+// hiện trong listing (theo docs Shelby).
 async function listAccountBlobs(
   prefix = ""
 ): Promise<{ blobNameSuffix: string; creationMicros: number }[]> {
-  const owner = AccountAddress.fromString(process.env.VITE_SHELBY_ACCOUNT_ADDRESS!);
   const out: { blobNameSuffix: string; creationMicros: number }[] = [];
-  const PAGE = 500;
-  let startAfterKey: string | undefined;
-
-  for (;;) {
-    const page = await shelbyClient.index.listObjectsByPrefix({
-      owner, prefix, startAfterKey, limit: PAGE,
-    });
-    for (const o of page) {
-      out.push({ blobNameSuffix: o.key, creationMicros: Number(o.committedAtMicros) });
+  let token: string | undefined;
+  do {
+    const page = await s3.send(new ListObjectsV2Command({
+      Bucket: BUCKET, Prefix: prefix, ContinuationToken: token,
+    }));
+    for (const o of page.Contents ?? []) {
+      if (o.Key) out.push({ blobNameSuffix: o.Key, creationMicros: (o.LastModified?.getTime() ?? 0) * 1000 });
     }
-    if (page.length < PAGE) break;
-    startAfterKey = page[page.length - 1].key;
-  }
+    token = page.IsTruncated ? page.NextContinuationToken : undefined;
+  } while (token);
   return out;
 }
 
@@ -285,7 +243,14 @@ async function shelbyFetchVersioned<T = any>(key: string, timeoutMs = 6000): Pro
     return shelbyFetchJSON<T>(key, timeoutMs);
   }
 
-  matches.sort((a, b) => b.creationMicros - a.creationMicros); // mới nhất trước
+  // Sắp xếp theo timestamp nhúng trong tên blob (`${key}_${ts}_${rand}`) vì
+  // LastModified của S3 chỉ có độ phân giải 1 giây — 2 lần ghi liên tiếp
+  // (like/comment) có thể trùng LastModified và chọn nhầm bản cũ.
+  const tsOf = (b: { blobNameSuffix: string; creationMicros: number }) => {
+    const n = Number(b.blobNameSuffix.split("_").at(-2));
+    return Number.isFinite(n) ? n : b.creationMicros / 1000;
+  };
+  matches.sort((a, b) => tsOf(b) - tsOf(a)); // mới nhất trước
   return shelbyFetchJSON<T>(matches[0].blobNameSuffix, timeoutMs);
 }
 
@@ -810,27 +775,27 @@ app.get("/api/stories/:id/likes", async (req, res) => {
 // ─── GET /api/blob/:blobName ─────────────────────────────────────────────────
 
 app.get("/api/blob/:blobName", async (req, res) => {
+  const ctrl  = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 8000);
   try {
-    const ctrl  = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 8000);
-
-    const r = await fetch(SHELBY_BASE + req.params.blobName, {
-      signal:  ctrl.signal,
-      headers: { Authorization: "Bearer " + process.env.VITE_SHELBY_API_KEY },
-    });
-    clearTimeout(timer);
-
-    if (!r.ok) return res.status(r.status).json({ error: "Blob not found" });
-
-    const buffer  = await r.arrayBuffer();
+    const r = await s3.send(
+      new GetObjectCommand({ Bucket: BUCKET, Key: req.params.blobName }),
+      { abortSignal: ctrl.signal }
+    );
+    const buffer  = Buffer.from(await r.Body!.transformToByteArray());
     const isImage = req.params.blobName.startsWith("geostory_img_");
     res.set("Content-Type", isImage ? "image/jpeg" : "application/json");
     res.set("Cache-Control", "public, max-age=86400");
-    res.send(Buffer.from(buffer));
+    res.send(buffer);
 
-  } catch (err) {
+  } catch (err: any) {
+    if (err?.name === "NoSuchKey" || err?.$metadata?.httpStatusCode === 404) {
+      return res.status(404).json({ error: "Blob not found" });
+    }
     console.error("[GET /api/blob]", err);
     res.status(500).json({ error: "Server error" });
+  } finally {
+    clearTimeout(timer);
   }
 });
 
